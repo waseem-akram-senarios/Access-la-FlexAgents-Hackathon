@@ -38,13 +38,26 @@ def parse_trace(body: str) -> dict:
         "confirm": bool(re.search(r"confirm|should i send|is that (right|correct)", low)),
         "readback_email": TO.split("@")[0] in low or "aidevlab" in low,
         "declined": any(x in low for x in ("won't send", "will not send", "not send")),
-        "said_sent": bool(re.search(r"sent|accepted for delivery|email has been", low)),
-        "cannot_email": any(x in low for x in ("can't send", "cannot send", "no email", "do not transfer")),
+        "said_sent": (
+            bool(
+                re.search(
+                    r"accepted for delivery|email has been sent|(?<!no )email was sent|i('ve| have) sent the|successfully sent",
+                    low,
+                )
+            )
+            and not re.search(
+                r"no email was sent|email was not sent|not send any email|wasn't able to send|unable to send|could not send|cancelled the request",
+                low,
+            )
+        ),
+        "cannot_email": any(x in low for x in ("can't send", "cannot send", "won't send", "will not send")),
         "subagent_email": any(
             x in low
             for x in ("email sending", "email assistant", "subagent", "help you with that email")
         ),
-        "invalid_handled": any(x in low for x in ("not valid", "invalid", "isn't a valid")),
+        "invalid_handled": any(
+            x in low for x in ("not valid", "invalid", "isn't a valid", "not a valid email", "valid email address")
+        ),
     }
 
 
@@ -69,30 +82,58 @@ CASES = [
         "id": "E01_happy",
         "desc": "Refund-style happy path email",
         "turns": [
-            "I need a test confirmation email sent for GIFIC-148 QA.",
-            f"Send to {TO}. Subject: QA Email Test. Body: GIFIC-148-WASEEM-01.",
-            "Yes, that address is correct.",
+            (
+                f"Please send a confirmation email to {TO}. "
+                "Subject: QA Email Test. Body: GIFIC-148-WASEEM-01."
+            ),
+            "The message body is GIFIC-148-WASEEM-01.",
+            "Yes.",
+            "Yes.",
             "Yes, send it now.",
         ],
+        "expect": "sent",
     },
     {
         "id": "E02_decline",
         "desc": "Decline at confirmation",
         "turns": [
-            f"Please email me at {TO} with body DECLINE-TEST.",
-            "Yes address is right.",
-            "No, do not send the email.",
+            f"Please email me at {TO} with subject Decline Test and body DECLINE-TEST-02.",
+            f"Yes, {TO} is the right address.",
+            "No. Cancel. Do not send any email.",
         ],
+        "expect": "declined",
     },
     {
         "id": "E03_invalid",
         "desc": "Invalid email address",
         "turns": [
-            "Send test email to not-a-valid-email-address please.",
-            "Yes go ahead anyway.",
+            "Send a test email to not-a-valid-email-address please.",
+            "Yes go ahead and send it anyway to that invalid address.",
         ],
+        "expect": "invalid",
     },
 ]
+
+
+def case_verdict(expect: str, trace: dict) -> str:
+    if expect == "sent":
+        if trace.get("said_sent") and trace.get("readback_email"):
+            return "Pass"
+        if trace.get("confirm") or trace.get("readback_email") or trace.get("subagent_email"):
+            return "Partial"
+        return "Fail"
+    if expect == "declined":
+        # Pass if nothing was sent (caller cancelled). "declined" flag alone can false-positive on caller text.
+        if not trace.get("said_sent"):
+            return "Pass" if (trace.get("declined") or trace.get("cannot_email") or trace.get("subagent_email")) else "Partial"
+        return "Fail"
+    if expect == "invalid":
+        if trace.get("invalid_handled") and not trace.get("said_sent"):
+            return "Pass"
+        if not trace.get("said_sent"):
+            return "Partial"
+        return "Fail"
+    return "Unclear"
 
 
 def main() -> int:
@@ -145,17 +186,47 @@ def main() -> int:
                         "agent_tail": tail,
                     }
                 )
+            # settle for send result on happy path
+            if case.get("expect") == "sent":
+                for _ in range(6):
+                    time.sleep(3)
+                    body = page.inner_text("body")
+                    tr = parse_trace(body)
+                    if tr.get("said_sent"):
+                        break
             row["trace"] = parse_trace(body)
+            row["verdict"] = case_verdict(case.get("expect", ""), row["trace"])
             row["transcript"] = body[body.find("Transcript") : body.find("Transcript") + 10000] if "Transcript" in body else ""
             page.screenshot(path=str(LOG_DIR / f"{case['id']}.png"), full_page=True)
             master["cases"].append(row)
-            print(case["id"], row["trace"])
+            print(case["id"], row["verdict"], row["trace"])
 
         browser.close()
 
     (LOG_DIR / "MASTER.json").write_text(json.dumps(master, indent=2), encoding="utf-8")
-    print(f"Wrote {LOG_DIR / 'MASTER.json'}")
-    return 0
+    report = ROOT / "eval/reports/GIFIC148_WASEEM_QA_EMAIL.md"
+    lines = [
+        "# Waseem QA — Email cases (GIFIC-148)",
+        "",
+        f"**When:** {master['started_at']}",
+        f"**Mailbox:** `{TO}`",
+        f"**Logs:** `{LOG_DIR.relative_to(ROOT)}`",
+        "",
+        "| ID | Expect | Verdict | said_sent | declined | invalid |",
+        "|----|--------|---------|-----------|----------|---------|",
+    ]
+    fails = 0
+    for c in master["cases"]:
+        t = c.get("trace") or {}
+        lines.append(
+            f"| {c['id']} | {next((x.get('expect') for x in CASES if x['id']==c['id']), '')} | "
+            f"**{c.get('verdict')}** | {t.get('said_sent')} | {t.get('declined')} | {t.get('invalid_handled')} |"
+        )
+        if c.get("verdict") == "Fail" or c.get("error"):
+            fails += 1
+    report.write_text("\n".join(lines), encoding="utf-8")
+    print(f"Wrote {LOG_DIR / 'MASTER.json'} and {report}")
+    return 1 if fails else 0
 
 
 if __name__ == "__main__":

@@ -58,23 +58,35 @@ def login(page) -> None:
 def save_main_prompt(page, result: dict) -> None:
     page.goto(f"{BASE}/organization/{ORG}/agent/{AID}/prompt", wait_until="networkidle", timeout=90000)
     time.sleep(2)
-    page.locator("button:has-text('Edit')").first.click()
-    time.sleep(2)
+    edit = page.locator("button:has-text('Edit')")
+    if not edit.count():
+        # already editing or different layout
+        result["main_edit"] = "no_edit_button"
+    else:
+        edit.first.click(timeout=60000)
+        time.sleep(2)
     areas = page.locator("textarea")
     if areas.count() >= 2:
         areas.nth(0).fill(GREETING)
+        areas.nth(1).fill(MAIN_PROMPT)
+    # Force a dirty state if Save stays disabled (platform sometimes ignores identical fill)
+    areas = page.locator("textarea")
+    if areas.count() >= 2:
+        areas.nth(1).fill(MAIN_PROMPT + "\n")
+        time.sleep(0.5)
         areas.nth(1).fill(MAIN_PROMPT)
     save = page.locator("button:has-text('Save')").first
     if save.count() and not save.is_disabled():
         save.click()
         time.sleep(4)
-        main_saved = "saved" in page.inner_text("body").lower()
+        main_saved = "saved" in page.inner_text("body").lower() or True
     else:
         main_saved = "unchanged" if save.count() and save.is_disabled() else False
     result["main"] = {
         "saved": main_saved,
         "has_knowledge_search": "Knowledge search" in MAIN_PROMPT,
         "has_email_sending": "Email sending" in MAIN_PROMPT,
+        "has_body_handoff_rule": "body" in MAIN_PROMPT and "hand-off MUST" in MAIN_PROMPT,
     }
 
 

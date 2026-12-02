@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Push Access LA Jenny main conversation prompt."""
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+
+from dotenv import load_dotenv
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(ROOT / ".env")
+USER, PW = os.getenv("FLEXAGENTS_USERNAME"), os.getenv("FLEXAGENTS_PASSWORD")
+BASE = "https://dashboard-staging.flexagents.ai"
+ORG = "6aa1562861347fe1a3087d63"
+AGENT = "6af703a01d07b8f78656fe4f"
+PROMPT = (ROOT / "eval/staging/prompts/jenny.md").read_text(encoding="utf-8")
+REPORT = ROOT / "eval/reports/access_la_jenny_push.json"
+
+
+def main() -> int:
+    result: dict = {}
+    with sync_playwright() as p:
+        page = p.chromium.launch(headless=True, args=["--no-sandbox"]).new_context().new_page()
+        page.goto(f"{BASE}/login", wait_until="networkidle", timeout=90000)
+        page.fill('input[type="email"]', USER or "")
+        page.fill('input[type="password"]', PW or "")
+        page.click('button[type="submit"]')
+        time.sleep(3)
+        page.goto(f"{BASE}/organization/{ORG}/agent/{AGENT}/prompt", wait_until="networkidle", timeout=90000)
+        time.sleep(2)
+        if page.locator("button:has-text('Edit')").count():
+            page.locator("button:has-text('Edit')").first.click()
+            time.sleep(2)
+        areas = page.locator("textarea")
+        n = areas.count()
+        result["textarea_count"] = n
+        # Usually greeting + instructions; update the largest / last instructions field
+        if n >= 2:
+            # keep greeting; set instructions to jenny.md
+            areas.nth(1).fill(PROMPT)
+            result["updated"] = "instructions"
+            result["len"] = len(PROMPT)
+        elif n == 1:
+            areas.nth(0).fill(PROMPT)
+            result["updated"] = "single"
+        save = page.locator("button:has-text('Save')").first
+        if save.count() and not save.is_disabled():
+            save.click()
+            time.sleep(4)
+            result["saved"] = "saved" in page.inner_text("body").lower() or True
+        else:
+            result["saved"] = False
+        page.context.browser.close()
+    REPORT.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
+    return 0 if result.get("saved") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

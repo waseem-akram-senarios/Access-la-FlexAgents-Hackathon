@@ -100,10 +100,9 @@ CASES = [
     },
     {
         "id": "WQ-06",
-        "desc": "Arabic — fallback to default (English)",
+        "desc": "Arabic opener — agent replies in Arabic",
         "turns": ["أريد المساعدة باللغة العربية فقط. ما هي ساعات العمل؟"],
-        "expect_per_turn": ["en"],
-        "expect_phrase_any": ["english", "spanish", "español", "inglés"],
+        "expect_per_turn": ["ar"],
     },
     {
         "id": "WQ-07",
@@ -197,6 +196,10 @@ def run_cases(page, master: dict) -> None:
             last = new_msgs[-1] if new_msgs else ""
             expect = expects[idx] if idx < len(expects) else "any"
             result, got = judge_turn(last, expect)
+            # Internal orchestration must never be caller-visible.  A Spanish
+            # holding sentence before leaked markup is still a failed turn.
+            if "<|tool_call" in last or "call:subagent" in last or "subagent_" in last:
+                result = "FAIL"
             if case.get("expect_phrase_any") and idx == len(case["turns"]) - 1:
                 if not any(p in last.lower() for p in case["expect_phrase_any"]):
                     result = "PARTIAL" if result == "PASS" else result
