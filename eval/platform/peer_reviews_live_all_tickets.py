@@ -35,16 +35,33 @@ AL_ORG = "6aa1562861347fe1a3087d63"
 AL_AGENT = "6af703a01d07b8f78656fe4f"
 BW_ORG = "6af96a0fbdbf32a95ff4651b"
 BW_TEST = "6b129b3c5d0192db49f43277"
-SLOW = 350
+SLOW = 450
 
 RESULTS: list[dict] = []
 
 
-def overlay(page, text: str) -> None:
+def overlay(page, text: str, *, ticket: str | None = None, step: str | None = None) -> None:
+    """Big on-screen banner so the user can follow every ticket in the headed UI."""
     try:
         page.evaluate(
-            """(t)=>{let el=document.getElementById('qa');if(!el){el=document.createElement('div');el.id='qa';el.style.cssText='position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#0f172a;color:#fff;padding:12px 16px;font:700 15px Arial';document.body.appendChild(el);}el.textContent=t;}""",
-            text[:230],
+            """({text, ticket, step})=>{
+  let el=document.getElementById('qa-live');
+  if(!el){
+    el=document.createElement('div');
+    el.id='qa-live';
+    el.style.cssText=[
+      'position:fixed','top:0','left:0','right:0','z-index:2147483647',
+      'background:linear-gradient(90deg,#0f172a,#1e3a8a)',
+      'color:#f8fafc','padding:14px 18px','font:700 16px/1.35 Arial,sans-serif',
+      'box-shadow:0 8px 28px rgba(0,0,0,.45)','border-bottom:4px solid #f59e0b'
+    ].join(';');
+    document.body.appendChild(el);
+  }
+  const meta = [ticket, step].filter(Boolean).join('  ·  ');
+  el.innerHTML = (meta ? `<div style="opacity:.9;font-size:13px;margin-bottom:4px">${meta}</div>` : '')
+    + `<div>${text}</div>`;
+}""",
+            {"text": text[:260], "ticket": ticket or "", "step": step or ""},
         )
     except Exception:
         pass
@@ -103,6 +120,21 @@ def body_has(page, pat: str) -> bool:
     return bool(re.search(pat, page.inner_text("body"), re.I))
 
 
+def ensure_auth(page) -> None:
+    """Re-login if staging bounced us to the login wall mid-run."""
+    try:
+        url = page.url or ""
+        if "/login" in url or body_has(page, r"Sign in|Log in|Welcome back"):
+            overlay(page, "Session expired — logging in again…", step="AUTH")
+            login(page)
+            time.sleep(1.0)
+    except Exception:
+        try:
+            login(page)
+        except Exception:
+            pass
+
+
 def goto(page, path: str) -> None:
     url = path if path.startswith("http") else f"{BASE}{path}"
     page.goto(url, wait_until="domcontentloaded", timeout=120000)
@@ -158,24 +190,38 @@ def main() -> None:
                     raise
                 time.sleep(3)
         time.sleep(1.2)
-        overlay(page, "PEER REVIEWS LIVE — logged in — starting all 50 tickets")
-        time.sleep(1)
+        overlay(
+            page,
+            "PEER REVIEWS LIVE UI — logged in — starting all 50 Jira tickets (watch this window)",
+            step=f"0/{len(tickets)}",
+        )
+        time.sleep(2)
 
         # helpers for common pages
         def al(route: str) -> None:
+            ensure_auth(page)
             goto(page, f"/organization/{AL_ORG}/agent/{AL_AGENT}/{route}")
 
         def bw_test() -> None:
+            ensure_auth(page)
             goto(page, f"/organization/{BW_ORG}/agent/{BW_TEST}/test")
 
         # Process each ticket
-        for t in tickets:
+        for idx, t in enumerate(tickets, 1):
             key = t["key"]
             summary = t.get("summary") or key
-            overlay(page, f"TESTING {key}: {summary[:80]}")
-            print("\n" + "=" * 70 + f"\nNEXT {key}: {summary}\n" + "=" * 70, flush=True)
+            jira_url = t.get("url") or f"https://gific.atlassian.net/browse/{key}"
+            overlay(
+                page,
+                f"TESTING {key}: {summary[:90]}",
+                ticket=f"{idx}/{len(tickets)}  {key}",
+                step=f"Jira status={t.get('status') or '?'}  |  open: {jira_url}",
+            )
+            print("\n" + "=" * 70 + f"\nNEXT {idx}/{len(tickets)} {key}: {summary}\n{jira_url}\n" + "=" * 70, flush=True)
+            time.sleep(1.2)
 
             try:
+                ensure_auth(page)
                 # ---- N/A PRD / backend-only ----
                 if key in {
                     "GIFIC-99",

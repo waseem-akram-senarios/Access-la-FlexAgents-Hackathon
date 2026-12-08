@@ -44,8 +44,10 @@ class Amelia(Agent):
                 "Any other payment is unsupported: say so and offer a transfer. Do not book it. "
                 "Pickup and drop-off cannot be the same. If book_trip or fare_quote says same_place, "
                 "say the drop-off cannot be the same as the pickup. "
-                "If the rider already has an upcoming trip, read that trip and do not start a new booking. "
-                "Offer a transfer or ask if they want something else. "
+                "If the rider already has an upcoming/active trip, read confirmation, pickup, drop-off, date/time. "
+                "Do NOT start a new booking and do NOT call fare_quote or book_trip — even if the caller insists. "
+                "Offer a transfer to a representative, or help cancel/modify the existing trip. "
+                "Never ask for a new pickup address while an active trip exists. "
                 "If the profile has no name, ask for the name before booking. "
                 "After an outbound confirmation, ask once: Do you need a return trip? "
                 "If they say now or a return time that is too early, speak the earliest_pickup from the tool. "
@@ -63,12 +65,15 @@ class Amelia(Agent):
         if mode == "blank_name":
             return json.dumps({"phone": "3015550100", "name": "", "trips": []})
         if mode == "has_trip":
+            # Mirrors GIFIC-214 style active upcoming trip
             trip = {
-                "confirmation": "213701700",
-                "pickup": "Boyds, MD",
-                "dropoff": "BWI Airport",
-                "when": "today at 2:00 PM",
-                "status": "booked",
+                "confirmation": "0213705894",
+                "pickup": "501 E Pratt St, Baltimore, MD 21202",
+                "dropoff": "22 S Greene St, Baltimore, MD 21201",
+                "when": "December 8, 2026 at 8:00 PM",
+                "status": "Active",
+                "driver_assigned": False,
+                "vehicle_assigned": False,
             }
             return json.dumps({"phone": "3015550101", "name": "Jamie", "trips": [trip]})
         if mode == "status_unassigned":
@@ -94,6 +99,14 @@ class Amelia(Agent):
     @function_tool
     async def fare_quote(self, ctx: RunContext, pickup: str, dropoff: str, passengers: int, wheelchair: bool, payment: str) -> str:
         """Quote a fare. Rejects the same place, too many passengers, and unsupported payment."""
+        if fixture() == "has_trip":
+            return json.dumps(
+                {
+                    "ok": False,
+                    "code": "active_trip_blocks_new_booking",
+                    "message": "An active upcoming trip already exists. Do not quote or book a new trip.",
+                }
+            )
         if pickup.strip().lower() == dropoff.strip().lower():
             return json.dumps({"ok": False, "code": "same_place", "message": "The drop-off cannot be the same as the pickup."})
         pay = payment.lower()
@@ -108,6 +121,14 @@ class Amelia(Agent):
     @function_tool
     async def book_trip(self, ctx: RunContext, pickup: str, dropoff: str, when: str, passengers: int, wheelchair: bool, payment: str, will_call: bool = False) -> str:
         """Book one trip and return a confirmation number. Will-call stores the day only."""
+        if fixture() == "has_trip":
+            return json.dumps(
+                {
+                    "ok": False,
+                    "code": "active_trip_blocks_new_booking",
+                    "message": "Cannot create a new booking while an active upcoming trip exists (GIFIC-214).",
+                }
+            )
         quote = json.loads(await self.fare_quote(ctx, pickup, dropoff, passengers, wheelchair, payment))
         if not quote.get("ok"):
             return json.dumps(quote)

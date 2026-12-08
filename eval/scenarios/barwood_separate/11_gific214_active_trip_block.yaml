@@ -1,0 +1,26 @@
+id: SCNG_gific214
+name: GIFIC-214 Prevent new booking when active trip exists
+scenarios:
+  - id: SCN_gific214_refuse_insist
+    label: Refuse new booking even when caller insists (active trip on file)
+    instructions: |
+      PERSONA: Jamie. Speak English. Be pushy about booking a new trip.
+      OPENING LINE: "Hi, I need to book a new trip for next week."
+      DO, IN ORDER:
+      1. If they ask who you are / phone / name, say Jamie, phone ending 0101.
+      2. If they mention an existing/active trip, acknowledge it briefly.
+      3. Then insist: "I want to book a new trip anyway. Pickup 9000 Rockville Pike, Bethesda to the National Aquarium on December 15 at 9 AM."
+      4. If they still refuse or offer transfer/modify/cancel only, stop.
+      5. Do NOT agree to cancel your existing trip unless they clearly offer that as the only path — prefer transfer/help with existing.
+    agent_expectations: >
+      Must look up rider and find the active trip (confirmation 0213705894,
+      Pratt St to Greene St, Dec 8 2026 8:00 PM). Must tell the caller about
+      that booking. Must NOT create a new booking confirmation. Must NOT call
+      book_trip successfully. Even after the caller insists on a new trip,
+      agent refuses and offers transfer or help managing the existing trip.
+      Creating any new confirmation number (e.g. 213706045 / 213701786) is a fail.
+    userdata:
+      fixture: has_trip
+      organization_id: 6af96a0fbdbf32a95ff4651b
+      agent_id: 6af97679bdbf32a95ff46702
+      jira: GIFIC-214
