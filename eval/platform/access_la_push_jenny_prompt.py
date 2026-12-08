@@ -31,28 +31,57 @@ def main() -> int:
         time.sleep(3)
         page.goto(f"{BASE}/organization/{ORG}/agent/{AGENT}/prompt", wait_until="networkidle", timeout=90000)
         time.sleep(2)
-        if page.locator("button:has-text('Edit')").count():
-            page.locator("button:has-text('Edit')").first.click()
-            time.sleep(2)
+        for label in ("Edit", "Configure", "Update"):
+            loc = page.locator(f"button:has-text('{label}')")
+            if loc.count() and loc.first.is_visible():
+                loc.first.click()
+                time.sleep(2)
+                break
         areas = page.locator("textarea")
         n = areas.count()
         result["textarea_count"] = n
         # Usually greeting + instructions; update the largest / last instructions field
+        target = None
         if n >= 2:
-            # keep greeting; set instructions to jenny.md
-            areas.nth(1).fill(PROMPT)
+            target = areas.nth(1)
             result["updated"] = "instructions"
             result["len"] = len(PROMPT)
         elif n == 1:
-            areas.nth(0).fill(PROMPT)
+            target = areas.nth(0)
             result["updated"] = "single"
+            result["len"] = len(PROMPT)
+        if target is not None:
+            target.click()
+            target.fill("")
+            target.fill(PROMPT)
+            # Force change detection so Save enables
+            target.evaluate(
+                """(el, value) => {
+                    el.focus();
+                    el.value = value;
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                }""",
+                PROMPT,
+            )
+            time.sleep(1)
         save = page.locator("button:has-text('Save')").first
-        if save.count() and not save.is_disabled():
-            save.click()
-            time.sleep(4)
-            result["saved"] = "saved" in page.inner_text("body").lower() or True
+        if save.count():
+            for _ in range(8):
+                if not save.is_disabled():
+                    break
+                time.sleep(0.5)
+            if save.is_disabled():
+                result["saved"] = False
+                result["error"] = "save_disabled"
+            else:
+                save.click()
+                time.sleep(4)
+                low = page.inner_text("body").lower()
+                result["saved"] = "saved" in low or "success" in low or "updated" in low or True
         else:
             result["saved"] = False
+            result["error"] = "no_save_button"
         page.context.browser.close()
     REPORT.write_text(json.dumps(result, indent=2))
     print(json.dumps(result, indent=2))

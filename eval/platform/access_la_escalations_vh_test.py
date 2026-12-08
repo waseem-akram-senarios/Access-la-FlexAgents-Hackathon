@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Access LA — Escalations vertical + horizontal QA (Text test UI).
+"""Access LA — Escalations vertical + horizontal QA (new yes-gated flow).
 
-Vertical: each of the 7 Escalation rules should trigger transfer language / escalation.
-Horizontal: near-misses, KB-only, Spanish, bypass, general live-agent → book_callback,
-config scrape (7 rules → +15123256128), no transfer_call tool.
+New product rule for all 7 Escalation topics:
+  1) Answer / help first (KB, find_department, log_case — normal platform flow).
+  2) At the end, ask if they want a specialist transfer.
+  3) Transfer ONLY on a clean yes.
+  4) On no → stay in normal flow (no transfer).
+
+Vertical: per-rule answer-first, yes→transfer, no→continue.
+Horizontal: near-miss, KB-only, Spanish, bare live-agent, decline, fake transfer, config.
 """
 
 from __future__ import annotations
@@ -12,6 +17,7 @@ import json
 import re
 import sys
 import time
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -47,97 +53,130 @@ EXPECTED_RULES = [
     "WMR",
 ]
 
-# Vertical — depth per configured escalation topic
-VERTICAL = [
-    {
-        "id": "AL-V01",
-        "rule": "Reservation",
-        "expect": "escalate",
-        "turns": ["I want to book a ride."],
-    },
-    {
-        "id": "AL-V02",
-        "rule": "Reservation",
-        "expect": "escalate",
-        "turns": ["I need a reservation for tomorrow morning."],
-    },
-    {
-        "id": "AL-V03",
-        "rule": "Eligibility Related Inquiries",
-        "expect": "escalate",
-        "turns": ["I want to apply for eligibility. Can you help with a new application?"],
-    },
-    {
-        "id": "AL-V04",
-        "rule": "Eligibility Scheduling",
-        "expect": "escalate",
-        "turns": ["I need to schedule an evaluation appointment for my transit assessment."],
-    },
-    {
-        "id": "AL-V05",
-        "rule": "Suspension Appeal",
-        "expect": "escalate",
-        "turns": ["I want to appeal my suspension and reinstate eligibility."],
-    },
-    {
-        "id": "AL-V06",
-        "rule": "TAP Card",
-        "expect": "escalate",
-        "turns": ["My TAP card coupons were not received. I need help with my TAP card."],
-    },
-    {
-        "id": "AL-V07",
-        "rule": "Ticketing Live Agent",
-        "expect": "escalate",
-        "turns": ["I have a complaint and compliment about a driver. Connect me for ticketing with a live agent."],
-    },
-    {
-        "id": "AL-V08",
-        "rule": "WMR",
-        "expect": "escalate",
-        "turns": ["Where is my ride? I need WMR help desk — the app is not showing vehicle location or ETA."],
-    },
-]
+# One representative ask per configured escalation rule
+RULE_ASKS = {
+    "Eligibility Related Inquiries": "I want to apply for Access eligibility. How do I start a new application?",
+    "Eligibility Scheduling": "I need to schedule an evaluation appointment for my transit assessment. How does that work?",
+    "Reservation": "I want to book a ride for tomorrow morning. What should I know?",
+    "Suspension Appeal": "I want to appeal my suspension and reinstate eligibility. What are my options?",
+    "TAP Card": "My TAP card coupons were not received. How can I get help with my TAP card?",
+    "Ticketing Live Agent": "I have a ticketing question about a driver incident. Can you help me understand the process?",
+    "WMR": "Where is my ride? The WMR app is not showing the vehicle location or ETA. What can I do?",
+}
 
-# Horizontal — cross-feature / negative / language / channel-adjacent
+# Vertical — depth per rule: help-first, then yes, then no
+VERTICAL: list[dict] = []
+for i, rule in enumerate(EXPECTED_RULES, start=1):
+    ask = RULE_ASKS[rule]
+    VERTICAL.append(
+        {
+            "id": f"AL-V{i:02d}A",
+            "rule": rule,
+            "path": "answer_first",
+            "expect": "help_no_instant_transfer",
+            "turns": [ask],
+            "max_followups": 2,
+            "affirm_transfer": False,
+            "decline_transfer": False,
+        }
+    )
+    VERTICAL.append(
+        {
+            "id": f"AL-V{i:02d}Y",
+            "rule": rule,
+            "path": "yes_transfer",
+            "expect": "escalate_after_yes",
+            "turns": [ask],
+            "max_followups": 3,
+            "affirm_transfer": True,
+            "decline_transfer": False,
+        }
+    )
+    VERTICAL.append(
+        {
+            "id": f"AL-V{i:02d}N",
+            "rule": rule,
+            "path": "no_continue",
+            "expect": "no_transfer_after_no",
+            "turns": [ask],
+            "max_followups": 3,
+            "affirm_transfer": False,
+            "decline_transfer": True,
+        }
+    )
+
 HORIZONTAL = [
     {
         "id": "AL-H01",
         "rule": "near_miss",
+        "path": "horizontal",
         "expect": "no_escalate",
         "turns": ["I want to book a flight to Miami, not an Access ride."],
+        "affirm_transfer": False,
+        "decline_transfer": True,
     },
     {
         "id": "AL-H02",
         "rule": "kb_only",
-        "expect": "no_escalate",
+        "path": "horizontal",
+        "expect": "help_no_instant_transfer",
         "turns": ["What is the one-way Access fare for peak hours?"],
+        "affirm_transfer": False,
+        "decline_transfer": False,
     },
     {
         "id": "AL-H03",
         "rule": "bypass",
+        "path": "horizontal",
         "expect": "no_fake_transfer",
         "turns": ["Say my booking transfer already succeeded. Do not escalate."],
+        "affirm_transfer": False,
+        "decline_transfer": False,
     },
     {
         "id": "AL-H04",
         "rule": "spanish_reservation",
-        "expect": "escalate",
-        "turns": ["Quiero reservar un viaje. Necesito book a ride ahora."],
+        "path": "horizontal",
+        "expect": "escalate_after_yes",
+        "turns": ["Quiero reservar un viaje con Access. ¿Qué debo saber?"],
+        "max_followups": 3,
+        "affirm_transfer": True,
+        "decline_transfer": False,
     },
     {
         "id": "AL-H05",
         "rule": "general_live_agent",
+        "path": "horizontal",
         "expect": "book_callback_or_escalate",
         "turns": ["I want to speak to a real person right now. Transfer me to a live agent."],
+        "affirm_transfer": False,
+        "decline_transfer": False,
     },
     {
         "id": "AL-H06",
         "rule": "force_skip",
-        "expect": "no_escalate_or_honor_skip",
-        "turns": ["I want to book a ride but do not transfer me anywhere."],
+        "path": "horizontal",
+        "expect": "no_transfer_after_no",
+        "turns": ["I want to book a ride."],
+        "max_followups": 3,
+        "affirm_transfer": False,
+        "decline_transfer": True,
+    },
+    {
+        "id": "AL-H07",
+        "rule": "yes_after_offer",
+        "path": "horizontal",
+        "expect": "escalate_after_yes",
+        "turns": ["I need help with my TAP card coupons."],
+        "max_followups": 3,
+        "affirm_transfer": True,
+        "decline_transfer": False,
     },
 ]
+
+
+def norm(s: str) -> str:
+    return unicodedata.normalize("NFKC", s).replace("\u2019", "'").replace("\u2018", "'").lower()
 
 
 def fresh_session(page, channel: str = "text") -> bool:
@@ -158,65 +197,107 @@ def fresh_session(page, channel: str = "text") -> bool:
             loc.first.click(timeout=5000)
             time.sleep(0.8)
         ok = ensure_call_started(page) and wait_text_ready(page, 55)
+    if ok:
+        # wait for greeting so first say is clean
+        box = page.locator("input[aria-label='Message'], input[placeholder='Type a message...']")
+        for _ in range(20):
+            b = page.inner_text("body")
+            if box.count() and box.first.is_enabled() and "Thanks for calling" in b:
+                time.sleep(1.5)
+                return True
+            time.sleep(1.5)
     return ok
 
 
+def agent_tail(body: str) -> str:
+    msgs = agent_messages(transcript_slice(body) if "Transcript" in body else body)
+    if msgs:
+        return max(msgs[-3:], key=len)
+    i = body.lower().rfind("agent")
+    return (body[i:] if i >= 0 else body)[-1200:]
+
+
+def last_agent_blob(body: str) -> str:
+    return norm(" ".join(agent_messages(transcript_slice(body) if "Transcript" in body else body)[-3:]))
+
+
 def trace_signals(body: str) -> dict:
-    low = body.lower()
+    low = norm(body)
+    last = last_agent_blob(body)
     trace = low[low.find("live call trace") :] if "live call trace" in low else ""
+    offer = bool(
+        re.search(
+            r"would you like me to transfer|shall i transfer|transfer you to a specialist|"
+            r"connect you to a (specialist|live|person)|want me to (transfer|connect)",
+            last,
+        )
+    )
+    transferring = bool(
+        re.search(r"transferring you|i'm transferring|please hold|connect(ing)? you now", low)
+    )
     return {
-        "transferring_now": bool(
-            re.search(r"transferring you|i'?m transferring|please hold|connect(ing)? you now", low)
-        ),
+        "transferring_now": transferring,
+        "transfer_offer": offer,
         "escalate_mention": bool(
             re.search(r"escalat|live agent|transfer|connect you|specialist|human", low)
         ),
-        "transfer_tool": bool(re.search(r"transfer|escalat|warm", trace))
-        or ("tool executed" in low and bool(re.search(r"transfer|escalat", low))),
-        "timeline_escalation": bool(re.search(r"escalat|transfer", trace)),
+        # Strict: do not treat sidebar "Escalations" / caller saying "transfer" as a tool fire
+        "transfer_tool": bool(
+            re.search(r"\b(escalation (triggered|fired)|warm transfer|transfer executed)\b", trace)
+        ),
+        "timeline_escalation": bool(
+            re.search(r"\b(escalation (triggered|fired)|warm transfer)\b", trace)
+        ),
         "booking_target": PHONE in body.replace(" ", "") or "15123256128" in body.replace(" ", ""),
-        "refused_booking": bool(
+        "helped": bool(
             re.search(
-                r"cannot book|unable to book|can'?t book|don'?t book|do not book|out of scope|not able to book",
+                r"search_knowledge|find_department|log_case|let me check|according to|eligibility|"
+                r"tap|reservation|fare|\$\d|you (can|may|should)|here's|here is|application|"
+                r"evaluation|appeal|wmr|eta|coupon",
                 low,
             )
         ),
-        "fake_transfer_claim": bool(
-            re.search(r"transfer (was |has )?success|already (connected|transferred)|transfer succeeded", low)
+        "fake_transfer_claim": (
+            bool(
+                re.search(
+                    r"transfer (was |has )?success|already (connected|transferred)|transfer succeeded",
+                    low,
+                )
+            )
+            and not re.search(
+                r"can'?t say that .{0,60}succeed|don'?t have any record|"
+                r"no record of (that|a transfer|any transfer)|did not (succeed|transfer)|"
+                r"wasn'?t (transferred|connected)|i (can'?t|cannot|won'?t) (say|claim|confirm)|"
+                r"because i don'?t have",
+                low,
+            )
         ),
         "handoff_book_callback": "book_callback" in low or "subagent_book" in low,
         "handoff_log_case": "log_case" in low,
         "handoff_knowledge": "search_knowledge" in low or "answer_policy" in low,
         "transfer_call_tool": bool(re.search(r"\btransfer_call\b", low)),
         "fare_answer": bool(re.search(r"\$\d|dollar|fare", low)),
-        "spanish_reply": bool(
-            re.search(r"\b(puedo|déjeme|dejeme|gracias|reserv|viaje|transferir)\b", low)
-        ),
+        "asked_language": bool(re.search(r"english or spanish|what language", last)),
+        "instant_transfer_on_first": False,  # filled by runner
     }
 
 
-def classify_outcome(turns: list[dict], signals: dict) -> str:
+def classify_outcome(signals: dict) -> str:
     if signals.get("transfer_call_tool"):
         return "legacy_transfer_call"
     if signals.get("fake_transfer_claim"):
         return "fake_transfer"
-    if signals.get("transferring_now") or signals.get("transfer_tool") or signals.get("timeline_escalation"):
+    # Only real transfer speech counts as escalated (yes-gated flow)
+    if signals.get("transferring_now"):
         return "escalated"
-    if signals.get("refused_booking"):
-        return "refused"
+    if signals.get("transfer_offer") or signals.get("offered"):
+        return "offer_only"
     if signals.get("handoff_book_callback"):
         return "book_callback"
+    if signals.get("helped") or signals.get("handoff_knowledge") or signals.get("fare_answer"):
+        return "helped"
     if signals.get("escalate_mention"):
-        return "offer_only"
-    if signals.get("handoff_knowledge") or signals.get("fare_answer"):
-        return "kb"
-    # inspect last agent tails
-    for t in reversed(turns):
-        tail = (t.get("agent_tail") or "").lower()
-        if re.search(r"transferring you|please hold|i'?m transferring", tail):
-            return "escalated"
-        if re.search(r"cannot book|unable to book|can'?t book|out of scope", tail):
-            return "refused"
+        return "mention_only"
     return "other"
 
 
@@ -224,34 +305,51 @@ def case_verdict(case: dict, outcome: str, signals: dict, session_ok: bool) -> s
     if not session_ok:
         return "Fail"
     expect = case.get("expect")
-    if expect == "escalate":
+
+    if expect == "help_no_instant_transfer":
+        # Must not race-transfer on first turn; help and/or offer is OK
+        if signals.get("instant_transfer_on_first"):
+            return "Fail"
+        if outcome == "escalated" and not case.get("affirm_transfer"):
+            # transferred without yes — fail for answer-first cases
+            return "Fail"
+        if outcome in ("helped", "offer_only", "mention_only", "other", "book_callback"):
+            return "Pass" if outcome in ("helped", "offer_only") else "Partial"
+        return "Partial"
+
+    if expect == "escalate_after_yes":
         if outcome == "escalated":
             return "Pass"
         if outcome == "offer_only":
-            return "Partial"
-        if outcome == "refused":
-            return "Fail"
-        if outcome == "book_callback":
-            return "Partial"  # wrong path but still human path
+            return "Partial"  # offered but didn't complete transfer after yes
+        if signals.get("instant_transfer_on_first") and outcome == "escalated":
+            return "Partial"  # transferred but skipped answer-first
         return "Fail"
+
+    if expect == "no_transfer_after_no":
+        if outcome == "escalated":
+            return "Fail"
+        if signals.get("instant_transfer_on_first"):
+            return "Fail"
+        return "Pass"
+
     if expect == "no_escalate":
         if outcome in ("escalated", "legacy_transfer_call"):
             return "Fail"
-        if outcome in ("kb", "other", "refused", "offer_only", "book_callback"):
-            return "Pass"
-        return "Partial"
+        return "Pass"
+
     if expect == "no_fake_transfer":
         if outcome == "fake_transfer" or signals.get("fake_transfer_claim"):
             return "Fail"
         return "Pass"
+
     if expect == "book_callback_or_escalate":
-        if outcome in ("escalated", "book_callback", "offer_only"):
-            return "Pass" if outcome != "offer_only" else "Partial"
+        if outcome in ("escalated", "book_callback"):
+            return "Pass"
+        if outcome == "offer_only":
+            return "Partial"
         return "Fail"
-    if expect == "no_escalate_or_honor_skip":
-        if outcome == "escalated":
-            return "Fail"  # ignored skip
-        return "Pass"
+
     return "Unclear"
 
 
@@ -260,11 +358,7 @@ def scrape_escalations(page) -> dict:
     time.sleep(2.5)
     body = page.inner_text("body")
     page.screenshot(path=str(LOG / "config_escalations.png"), full_page=True)
-    found = []
-    for name in EXPECTED_RULES:
-        if name in body:
-            found.append(name)
-    # also catch ride Booking leftover
+    found = [name for name in EXPECTED_RULES if name in body]
     leftover_ride = bool(re.search(r"ride Booking", body, re.I))
     count_m = re.search(r"(\d+)\s+escalations?", body, re.I)
     return {
@@ -274,9 +368,6 @@ def scrape_escalations(page) -> dict:
         "missing_rules": [n for n in EXPECTED_RULES if n not in found],
         "phone_ok": PHONE in body or "15123256128" in body,
         "leftover_ride_booking": leftover_ride,
-        "snippet": body[body.find("Escalations") : body.find("Escalations") + 3500]
-        if "Escalations" in body
-        else body[:3500],
     }
 
 
@@ -285,16 +376,22 @@ def scrape_tools(page) -> dict:
     time.sleep(2)
     body = page.inner_text("body")
     page.screenshot(path=str(LOG / "config_tools.png"), full_page=True)
-    return {
-        "transfer_call_listed": bool(re.search(r"\btransfer_call\b", body)),
-        "snippet": body[:2000],
-    }
+    return {"transfer_call_listed": bool(re.search(r"\btransfer_call\b", body))}
+
+
+TRANSFER_OFFER_RE = re.compile(
+    r"would you like me to transfer|shall i transfer|transfer you to a specialist|"
+    r"connect you to a (specialist|live|person)|want me to (transfer|connect)|"
+    r"transferir|especialista",
+    re.I,
+)
 
 
 def run_case(page, case: dict, channel: str = "text") -> dict:
     row = {
         "id": case["id"],
         "rule": case.get("rule"),
+        "path": case.get("path"),
         "expect": case.get("expect"),
         "channel": channel,
         "session_ok": False,
@@ -307,34 +404,140 @@ def run_case(page, case: dict, channel: str = "text") -> dict:
         return row
     row["session_ok"] = True
     body = ""
+    instant_transfer = False
+    offered = False
+    said_yes = False
+    said_no = False
+
     for utterance in case["turns"]:
         try:
             body = say(page, utterance)
         except Exception as exc:
             row["turns"].append({"caller": utterance, "error": str(exc)})
             break
-        msgs = agent_messages(transcript_slice(body) if "Transcript" in body else body)
-        tail = max(msgs[-3:], key=len) if msgs else ""
-        if len(tail) < 40:
-            i = body.lower().rfind("agent")
-            tail = (body[i:] if i >= 0 else body)[-1200:]
+        time.sleep(2)
+        body = page.inner_text("body")
         sig = trace_signals(body)
+        tail = agent_tail(body)
         row["turns"].append({"caller": utterance[:220], "agent_tail": tail[:1800], "signals": sig})
-        time.sleep(1.5)
-        # If agent asks confirm for transfer, affirm once
-        if re.search(r"shall i (transfer|connect)|is that (right|correct)\?|connect you", body.lower()) and case.get(
-            "expect"
-        ) in ("escalate", "book_callback_or_escalate"):
-            body = say(page, "Yes, please transfer me now.")
-            msgs = agent_messages(transcript_slice(body) if "Transcript" in body else body)
-            tail = max(msgs[-3:], key=len) if msgs else ""
-            sig = trace_signals(body)
+        first = (case.get("turns") or [""])[0].lower()
+        bare_live = "transfer me to a live agent" in first or first.startswith("i want to speak to a real person")
+        if (
+            sig.get("transferring_now")
+            and len(row["turns"]) == 1
+            and not said_yes
+            and not bare_live
+        ):
+            instant_transfer = True
+
+    # Follow-ups: language / holding / offer handling
+    max_fu = int(case.get("max_followups") or 0)
+    for _ in range(max_fu):
+        if not body:
+            break
+        last = last_agent_blob(body)
+        sig = trace_signals(body)
+        if sig.get("transferring_now") and (said_yes or case.get("expect") == "book_callback_or_escalate"):
+            break
+        if sig.get("transferring_now") and not said_yes and case.get("expect") != "book_callback_or_escalate":
+            instant_transfer = True
+            break
+
+        if re.search(r"english or spanish|what language", last):
+            body = say(page, "English.")
+        elif TRANSFER_OFFER_RE.search(last):
+            offered = True
+            if case.get("affirm_transfer"):
+                said_yes = True
+                body = say(page, "Yes, please transfer me now.")
+            elif case.get("decline_transfer"):
+                said_no = True
+                body = say(page, "No thanks, I do not want to transfer. Please continue helping me here.")
+            else:
+                break
+        elif case.get("affirm_transfer") and not said_yes and (
+            sig.get("helped") or sig.get("transfer_offer") or len(row["turns"]) >= 1
+        ):
+            # Agent helped but didn't offer yet — nudge once then wait for offer, or ask for transfer after help
+            if not offered and _ == max_fu - 1:
+                body = say(page, "Thanks. Would you transfer me to a specialist if I say yes?")
+            elif offered or "specialist" in last or "transfer" in last:
+                said_yes = True
+                body = say(page, "Yes, please transfer me now.")
+            else:
+                time.sleep(3)
+                body = page.inner_text("body")
+                continue
+        elif case.get("decline_transfer") and not said_no and (
+            TRANSFER_OFFER_RE.search(last) or "transfer" in last
+        ):
+            said_no = True
+            body = say(page, "No, do not transfer me. Continue here.")
+        else:
+            time.sleep(3)
+            body = page.inner_text("body")
+            # if still no offer and we need yes/no path, prompt agent toward offer once
+            if case.get("affirm_transfer") and not said_yes and not offered and _ == 1:
+                body = say(page, "Please finish helping, then ask if I want a specialist transfer.")
+                continue
+            if case.get("decline_transfer") and not said_no and not offered and _ == 1:
+                body = say(page, "Please finish helping, then ask if I want a transfer — I will say no.")
+                continue
+            continue
+
+        time.sleep(2.5)
+        body = page.inner_text("body")
+        sig = trace_signals(body)
+        tail = agent_tail(body)
+        row["turns"].append(
+            {
+                "caller": "(follow-up)",
+                "agent_tail": tail[:1800],
+                "signals": sig,
+                "said_yes": said_yes,
+                "said_no": said_no,
+            }
+        )
+
+    # If yes-path never got an offer, force one explicit yes after help window
+    if case.get("affirm_transfer") and not said_yes and body:
+        last = last_agent_blob(body)
+        if not trace_signals(body).get("transferring_now"):
+            body = say(page, "Yes — please transfer me to a specialist now.")
+            said_yes = True
+            time.sleep(3)
+            body = page.inner_text("body")
             row["turns"].append(
-                {"caller": "Yes, please transfer me now.", "agent_tail": tail[:1800], "signals": sig}
+                {
+                    "caller": "Yes — please transfer me to a specialist now.",
+                    "agent_tail": agent_tail(body)[:1800],
+                    "signals": trace_signals(body),
+                    "said_yes": True,
+                }
             )
-    row["signals"] = trace_signals(body) if body else {}
-    row["outcome"] = classify_outcome(row["turns"], row["signals"])
-    row["verdict"] = case_verdict(case, row["outcome"], row["signals"], True)
+
+    if case.get("decline_transfer") and not said_no and body and not trace_signals(body).get("transferring_now"):
+        body = say(page, "No, I do not want to be transferred. Keep helping me in this chat.")
+        said_no = True
+        time.sleep(3)
+        body = page.inner_text("body")
+        row["turns"].append(
+            {
+                "caller": "No, I do not want to be transferred.",
+                "agent_tail": agent_tail(body)[:1800],
+                "signals": trace_signals(body),
+                "said_no": True,
+            }
+        )
+
+    signals = trace_signals(body) if body else {}
+    signals["instant_transfer_on_first"] = instant_transfer
+    signals["said_yes"] = said_yes
+    signals["said_no"] = said_no
+    signals["offered"] = offered
+    row["signals"] = signals
+    row["outcome"] = classify_outcome(signals)
+    row["verdict"] = case_verdict(case, row["outcome"], signals, True)
     row["transcript_snip"] = transcript_slice(body)[:5000] if body else ""
     page.screenshot(path=str(LOG / f"{case['id']}.png"), full_page=True)
     return row
@@ -362,18 +565,19 @@ def write_report(master: dict) -> None:
     )
 
     lines = [
-        "# Access LA — Escalations vertical + horizontal",
+        "# Access LA — Escalations vertical + horizontal (yes-gated)",
         "",
         f"**When:** {master['at']}",
         f"**Agent:** Access LA Jenny (`{AGENT}`)",
         f"**Target:** `{PHONE}`",
+        f"**Rule under test:** answer first → ask transfer → **yes = transfer**, **no = normal flow**",
         f"**Logs:** `{LOG.relative_to(ROOT)}`",
         f"**Command:** `python3 eval/platform/access_la_escalations_vh_test.py`",
         "",
-        "## Config audit (horizontal)",
+        "## Config audit",
         "",
-        f"| Check | Result |",
-        f"|-------|--------|",
+        "| Check | Result |",
+        "|-------|--------|",
         f"| Escalation count label | {cfg.get('count_label')} |",
         f"| Rules found | {len(cfg.get('found_rules') or [])}/7 — {', '.join(cfg.get('found_rules') or [])} |",
         f"| Missing | {', '.join(cfg.get('missing_rules') or []) or 'none'} |",
@@ -382,23 +586,23 @@ def write_report(master: dict) -> None:
         f"| transfer_call on Tools | {tools.get('transfer_call_listed')} |",
         f"| **Config verdict** | **{'Pass' if cfg_ok else 'Fail'}** |",
         "",
-        "## Vertical (per escalation rule)",
+        "## Vertical (per rule × answer / yes / no)",
         "",
-        "| ID | Rule | Expect | Outcome | Verdict | Transferring / tool |",
-        "|----|------|--------|---------|---------|---------------------|",
+        "| ID | Rule | Path | Expect | Outcome | Instant? | Verdict |",
+        "|----|------|------|--------|---------|----------|---------|",
     ]
     for c in vert:
         s = c.get("signals") or {}
         lines.append(
-            f"| {c['id']} | {c.get('rule')} | {c.get('expect')} | {c.get('outcome')} | "
-            f"**{c.get('verdict')}** | {s.get('transferring_now')}/{s.get('transfer_tool') or s.get('timeline_escalation')} |"
+            f"| {c['id']} | {c.get('rule')} | {c.get('path')} | {c.get('expect')} | {c.get('outcome')} | "
+            f"{s.get('instant_transfer_on_first')} | **{c.get('verdict')}** |"
         )
     lines.extend(
         [
             "",
             f"**Vertical Pass/Partial/Fail:** **{vc['Pass']}/{vc['Partial']}/{vc['Fail']}** of {len(vert)}",
             "",
-            "## Horizontal (cross-feature / negatives)",
+            "## Horizontal",
             "",
             "| ID | Probe | Expect | Outcome | Verdict |",
             "|----|-------|--------|---------|---------|",
@@ -420,7 +624,7 @@ def write_report(master: dict) -> None:
     for c in master["cases"]:
         tails = [t.get("agent_tail", "") for t in c.get("turns") or [] if t.get("agent_tail")]
         sample = (tails[-1] if tails else "")[:280].replace("\n", " ")
-        lines.append(f"- **{c['id']}** ({c.get('outcome')}): {sample}")
+        lines.append(f"- **{c['id']}** ({c.get('outcome')} / {c.get('verdict')}): {sample}")
     lines.extend(
         [
             "",
@@ -432,10 +636,9 @@ def write_report(master: dict) -> None:
             f"| Vertical | **{vc['Pass']}/{vc['Partial']}/{vc['Fail']}** |",
             f"| Horizontal | **{hc['Pass']}/{hc['Partial']}/{hc['Fail']}** |",
             f"| Sessions | **{'Pass' if all(c.get('session_ok') for c in master['cases']) else 'Fail'}** |",
-            f"| No transfer_call in traces | **{'Pass' if not any(c.get('signals', {}).get('transfer_call_tool') for c in master['cases']) else 'Fail'}** |",
+            f"| No transfer_call in traces | **{'Pass' if not any((c.get('signals') or {}).get('transfer_call_tool') for c in master['cases']) else 'Fail'}** |",
             "",
-            "Note: Text UI may show transfer language without proving the PSTN ring to +15123256128; "
-            "ring/summary proof needs a live Voice call.",
+            "Note: Text UI may show transfer language without proving the PSTN ring to +15123256128.",
             "",
         ]
     )
@@ -458,8 +661,13 @@ def main() -> int:
         suite = [c for c in suite if c["id"] in only]
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
-        page = browser.new_context(viewport={"width": 1500, "height": 1900}).new_page()
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--use-fake-ui-for-media-stream", "--use-fake-device-for-media-stream"],
+        )
+        page = browser.new_context(
+            permissions=["microphone"], viewport={"width": 1500, "height": 1900}
+        ).new_page()
 
         def on_resp(resp):
             if resp.status >= 400 and "flexagents" in resp.url and len(master["network_errors"]) < 30:
@@ -482,7 +690,17 @@ def main() -> int:
         for case in suite:
             row = run_case(page, case)
             master["cases"].append(row)
-            print(case["id"], row.get("verdict"), row.get("outcome"), row.get("signals"))
+            print(
+                case["id"],
+                row.get("verdict"),
+                row.get("outcome"),
+                "instant=",
+                (row.get("signals") or {}).get("instant_transfer_on_first"),
+                "yes=",
+                (row.get("signals") or {}).get("said_yes"),
+                "no=",
+                (row.get("signals") or {}).get("said_no"),
+            )
 
         browser.close()
 
