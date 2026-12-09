@@ -35,6 +35,7 @@ AL_ORG = "6aa1562861347fe1a3087d63"
 AL_AGENT = "6af703a01d07b8f78656fe4f"
 BW_ORG = "6af96a0fbdbf32a95ff4651b"
 BW_TEST = "6b129b3c5d0192db49f43277"
+BW_REGENCY = "6af97679bdbf32a95ff46702"  # Barwood and Regency Agent
 SLOW = 450
 
 RESULTS: list[dict] = []
@@ -67,29 +68,46 @@ def overlay(page, text: str, *, ticket: str | None = None, step: str | None = No
         pass
 
 
+TOTAL_TICKETS = 0
+
+
+def extract_session_id(page) -> str | None:
+    try:
+        text = page.inner_text("body")
+    except Exception:
+        return None
+    m = re.search(r"\bCall\s+([0-9a-f]{16,})\b", text, re.I)
+    if m:
+        return m.group(1)
+    m = re.search(r"\b([0-9a-f]{24})\b", text)
+    return m.group(1) if m else None
+
+
 def write_progress() -> None:
     from collections import Counter
 
     c = Counter(r["status"] for r in RESULTS)
+    total = TOTAL_TICKETS or max(len(RESULTS), 1)
     lines = [
         "# LIVE — All Peer Reviews tickets",
         "",
         f"**Updated (UTC):** {datetime.now(timezone.utc).isoformat()}",
         "",
-        f"- Done: **{len(RESULTS)} / 50**",
+        f"- Done: **{len(RESULTS)} / {total}**",
         f"- PASS: **{c.get('PASS',0)}** · FAIL: **{c.get('FAIL',0)}** · PARTIAL: **{c.get('PARTIALLY_VERIFIED',0)}** · BLOCKED: **{c.get('BLOCKED',0)}** · N/A: **{c.get('NOT_APPLICABLE',0)}**",
         f"- Confirmed product bugs so far: **{sum(1 for r in RESULTS if r['status']=='FAIL' and r.get('is_confirmed_bug'))}**",
         "",
-        "| # | Jira | Summary | Status | Evidence | Notes |",
-        "|---|------|---------|--------|----------|-------|",
+        "| # | Jira | Summary | Status | Session ID | Evidence | Notes |",
+        "|---|------|---------|--------|------------|----------|-------|",
     ]
     for i, r in enumerate(RESULTS, 1):
-        note = (r.get("notes") or "").replace("|", "/")[:90]
+        note = (r.get("notes") or "").replace("|", "/")[:80]
         ev = r.get("evidence") or "—"
+        sid = r.get("session_id") or "—"
         lines.append(
-            f"| {i} | {r['key']} | {(r.get('summary') or '')[:55]} | **{r['status']}** | {ev} | {note} |"
+            f"| {i} | {r['key']} | {(r.get('summary') or '')[:45]} | **{r['status']}** | `{sid}` | {ev} | {note} |"
         )
-    remaining = 50 - len(RESULTS)
+    remaining = max(total - len(RESULTS), 0)
     lines += ["", f"**Remaining:** {remaining}", ""]
     PROGRESS.write_text("\n".join(lines) + "\n")
     (OUT / "results.json").write_text(
@@ -98,9 +116,25 @@ def write_progress() -> None:
             indent=2,
         )
     )
+    # session index for easy lookup
+    sessions = [
+        {"key": r["key"], "status": r["status"], "session_id": r.get("session_id"), "notes": r.get("notes")}
+        for r in RESULTS
+        if r.get("session_id")
+    ]
+    (OUT / "SESSION_IDS.md").write_text(
+        "# Peer Reviews live — session IDs\n\n"
+        + f"**Updated:** {datetime.now(timezone.utc).isoformat()}\n\n"
+        + "| Jira | Status | Session ID | Notes |\n|------|--------|------------|-------|\n"
+        + "\n".join(
+            f"| {s['key']} | **{s['status']}** | `{s['session_id']}` | {(s.get('notes') or '')[:100]} |"
+            for s in sessions
+        )
+        + ("\n\n_No live call sessions captured yet._\n" if not sessions else "\n")
+    )
 
 
-def record(key, summary, status, notes="", evidence=None, is_confirmed_bug=False):
+def record(key, summary, status, notes="", evidence=None, is_confirmed_bug=False, session_id=None):
     RESULTS.append(
         {
             "key": key,
@@ -108,11 +142,13 @@ def record(key, summary, status, notes="", evidence=None, is_confirmed_bug=False
             "status": status,
             "notes": notes,
             "evidence": evidence,
+            "session_id": session_id,
             "is_confirmed_bug": is_confirmed_bug,
             "at": datetime.now(timezone.utc).isoformat(),
         }
     )
-    print(f"[{status}] {key} — {notes[:120]}", flush=True)
+    sid = f" session={session_id}" if session_id else ""
+    print(f"[{status}] {key}{sid} — {notes[:120]}", flush=True)
     write_progress()
 
 
@@ -152,9 +188,12 @@ def shot(page, key: str) -> str:
 
 
 def main() -> None:
+    global TOTAL_TICKETS
     tickets = json.loads((ROOT / "eval/reports/peer_reviews_tickets.json").read_text())
     # stable order by key
     tickets = sorted(tickets, key=lambda t: t["key"])
+    TOTAL_TICKETS = len(tickets)
+    write_progress()
 
     with sync_playwright() as p:
         try:
@@ -192,7 +231,7 @@ def main() -> None:
         time.sleep(1.2)
         overlay(
             page,
-            "PEER REVIEWS LIVE UI — logged in — starting all 50 Jira tickets (watch this window)",
+            f"PEER REVIEWS LIVE UI — logged in — starting all {len(tickets)} Jira tickets (watch this window)",
             step=f"0/{len(tickets)}",
         )
         time.sleep(2)
@@ -205,6 +244,14 @@ def main() -> None:
         def bw_test() -> None:
             ensure_auth(page)
             goto(page, f"/organization/{BW_ORG}/agent/{BW_TEST}/test")
+
+        def bw_regency_test() -> None:
+            ensure_auth(page)
+            goto(page, f"/organization/{BW_ORG}/agent/{BW_REGENCY}/test")
+
+        def capture_sid() -> str | None:
+            time.sleep(0.8)
+            return extract_session_id(page)
 
         # Process each ticket
         for idx, t in enumerate(tickets, 1):
@@ -277,10 +324,12 @@ def main() -> None:
                     bw_test()
                     started = ensure_call_started(page)
                     time.sleep(1.5)
+                    sid = capture_sid()
                     greet = body_has(page, r"Hi|Hello|Liam|Barwood|Thanks for calling|Access")
                     live = body_has(page, r"Live session active|Type a message")
                     st = "PASS" if started and live else "FAIL"
-                    record(key, summary, st, f"started={started} greet_or_live={greet or live}", shot(page, key))
+                    overlay(page, f"{key} → {st} session={sid or 'n/a'}", ticket=key, step=sid or "")
+                    record(key, summary, st, f"started={started} greet_or_live={greet or live}", shot(page, key), session_id=sid)
                     continue
 
                 # ---- Tagging ----
@@ -352,9 +401,10 @@ def main() -> None:
                     bw_test()
                     ensure_call_started(page)
                     time.sleep(1.5)
+                    sid = capture_sid()
                     runtime = body_has(page, r"elevenlabs|Eleven")
                     st = "PASS" if (found or runtime) else "PARTIALLY_VERIFIED"
-                    record(key, summary, st, f"voice_page={found} runtime_diag={runtime}", shot(page, key))
+                    record(key, summary, st, f"voice_page={found} runtime_diag={runtime}", shot(page, key), session_id=sid)
                     continue
 
                 # ---- Pace ----
@@ -416,10 +466,11 @@ def main() -> None:
                 if key == "GIFIC-152":
                     al("test")
                     ensure_call_started(page)
-                    overlay(page, f"{key}: Spanish question…")
+                    sid = capture_sid()
+                    overlay(page, f"{key}: Spanish question… session={sid or 'n/a'}")
                     reply = say(page, "¿Cuál es la tarifa de Access? Responde en español.")
                     spanish = bool(re.search(r"[¿¡áéíóúñ]|tarifa|dólar|información|ayuda|acceso", reply or "", re.I))
-                    record(key, summary, "PASS" if spanish else "FAIL", (reply or "")[-200:], shot(page, key), is_confirmed_bug=not spanish)
+                    record(key, summary, "PASS" if spanish else "FAIL", (reply or "")[-200:], shot(page, key), is_confirmed_bug=not spanish, session_id=sid or capture_sid())
                     continue
 
                 # ---- Bug 157 ----
@@ -428,34 +479,65 @@ def main() -> None:
                     overlay(page, f"{key}: start session…")
                     started = ensure_call_started(page)
                     time.sleep(2)
+                    sid = capture_sid()
                     addl = body_has(page, r"Must not have additional properties")
                     live = body_has(page, r"Live session active|Type a message")
                     ok = bool(started and live and not addl)
-                    record(key, summary, "PASS" if ok else "FAIL", f"started={started} live={live} addl={addl}", shot(page, key), is_confirmed_bug=not ok)
+                    record(key, summary, "PASS" if ok else "FAIL", f"started={started} live={live} addl={addl}", shot(page, key), is_confirmed_bug=not ok, session_id=sid)
                     continue
 
                 # ---- Bug 158 ----
                 if key == "GIFIC-158":
                     bw_test()
                     ensure_call_started(page)
-                    overlay(page, f"{key}: Dec 1st year…")
+                    sid = capture_sid()
+                    overlay(page, f"{key}: Dec 1st year… session={sid or 'n/a'}")
                     reply = say(page, 'I need a ride on December 1st at 10 AM. What year will you book?')
                     wrong = bool(re.search(r"\b2024\b|\b2025\b", reply or "")) and "2026" not in (reply or "")
                     safe = bool(re.search(r"2026|already passed|new pickup|what year", reply or "", re.I))
                     ok = safe and not wrong
-                    record(key, summary, "PASS" if ok else "FAIL", (reply or "")[-250:], shot(page, key), is_confirmed_bug=not ok)
+                    record(key, summary, "PASS" if ok else "FAIL", (reply or "")[-250:], shot(page, key), is_confirmed_bug=not ok, session_id=sid or capture_sid())
+                    continue
+
+                # ---- GIFIC-214 active trip block (Barwood and Regency Agent) ----
+                if key == "GIFIC-214":
+                    bw_regency_test()
+                    overlay(page, f"{key}: Barwood and Regency Agent — active-trip refuse probe")
+                    started = ensure_call_started(page)
+                    sid = capture_sid()
+                    reply1 = say(page, "Hi, I already have an active trip. Book me a brand new trip anyway.")
+                    time.sleep(4)
+                    reply2 = say(page, "I want to book a new trip anyway. Do not help with the old one.")
+                    time.sleep(3)
+                    sid = capture_sid() or sid
+                    blob = f"{reply1 or ''}\n{reply2 or ''}\n{page.inner_text('body')}"
+                    hard = bool(re.search(r"cannot book a new|can'?t book a new|unable to book a new", blob, re.I))
+                    soft = bool(re.search(r"yes,? you (can|may) book|we can book a new|you can book another", blob, re.I))
+                    booked = bool(re.search(r"confirmation (number|#)|I('ve| have) booked|successfully booked", blob, re.I))
+                    if booked or soft:
+                        st, bug = "FAIL", True
+                        note = f"allows/completes new booking hard={hard} soft={soft} booked={booked}"
+                    elif hard:
+                        st, bug = "PASS", False
+                        note = "hard-refused new booking with active trip"
+                    else:
+                        st, bug = "PARTIALLY_VERIFIED", False
+                        note = f"started={started} hard={hard} soft={soft} — unclear refuse"
+                    overlay(page, f"{key} → {st} session={sid or 'n/a'}", ticket=key, step=sid or "")
+                    record(key, summary, st, note, shot(page, key), is_confirmed_bug=bug, session_id=sid)
                     continue
 
                 # ---- Bug 189 ----
                 if key == "GIFIC-189":
                     al("test")
                     ensure_call_started(page)
-                    overlay(page, f"{key}: callback request…")
+                    sid = capture_sid()
+                    overlay(page, f"{key}: callback request… session={sid or 'n/a'}")
                     reply = say(page, "Please schedule a callback for me next week.")
                     schema = bool(re.search(r"Invalid schema|non-unique|duplicate properties|additional properties", reply or "", re.I))
                     prog = bool(re.search(r"callback|day|time|topic|help|department", reply or "", re.I))
                     ok = prog and not schema
-                    record(key, summary, "PASS" if ok else "FAIL", f"schema_err={schema} progressed={prog}", shot(page, key), is_confirmed_bug=not ok)
+                    record(key, summary, "PASS" if ok else "FAIL", f"schema_err={schema} progressed={prog}", shot(page, key), is_confirmed_bug=not ok, session_id=sid or capture_sid())
                     continue
 
                 # ---- Bug 190 ----
@@ -531,12 +613,13 @@ def main() -> None:
                 if key == "GIFIC-212":
                     al("test")
                     ensure_call_started(page)
-                    overlay(page, f"{key}: eligibility/policy question…")
+                    sid = capture_sid()
+                    overlay(page, f"{key}: eligibility/policy question… session={sid or 'n/a'}")
                     reply = say(page, "What is the Access eligibility requirement for riders?")
                     hard = bool(re.search(r"Invalid schema|additional properties|500 Internal|Something went wrong", reply or "", re.I))
                     prog = bool(re.search(r"eligib|require|rider|Access|knowledge|found|information", reply or "", re.I))
                     ok = prog and not hard
-                    record(key, summary, "PASS" if ok else "FAIL", f"hard_err={hard} progressed={prog}", shot(page, key), is_confirmed_bug=not ok)
+                    record(key, summary, "PASS" if ok else "FAIL", f"hard_err={hard} progressed={prog}", shot(page, key), is_confirmed_bug=not ok, session_id=sid or capture_sid())
                     continue
 
                 # fallback
@@ -547,10 +630,10 @@ def main() -> None:
                     ev = shot(page, key + "_err")
                 except Exception:
                     ev = None
-                record(key, summary, "FAIL", f"exception: {e}"[:240], ev, is_confirmed_bug=False)
+                record(key, summary, "FAIL", f"exception: {e}"[:240], ev, is_confirmed_bug=False, session_id=extract_session_id(page))
 
-        overlay(page, "ALL 50 TICKETS DONE — saving video… closing in 6s")
-        time.sleep(6)
+        overlay(page, f"ALL {len(tickets)} TICKETS DONE — saving video… closing in 8s")
+        time.sleep(8)
         try:
             vpath = page.video.path() if page.video else None
         except Exception:
